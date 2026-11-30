@@ -229,8 +229,9 @@ export default function App() {
     let timer = null;
     const beat = async () => {
       try {
-        const battery = await getBattery();
-        await api.ingest({ battery: battery ?? undefined, signal: getSignal() || undefined, status: 'active' });
+        const [battery, waiting] = await Promise.all([getBattery(), listQueue().catch(() => [])]);
+        // The office sees how many videos are stuck on this tablet.
+        await api.ingest({ battery: battery ?? undefined, signal: getSignal() || undefined, status: 'active', pendingUploads: waiting.length });
         setCheckIn({ at: Date.now(), ok: true, rejected: false });
         kickQueueNow();
       } catch (e) {

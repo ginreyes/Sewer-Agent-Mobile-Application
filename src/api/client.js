@@ -12,6 +12,12 @@
 // A request with no answer used to leave the screen spinning for good (no
 // signal underground). Long enough for a slow link, short enough to give up.
 const REQUEST_TIMEOUT_MS = 20_000;
+// An upload is given up only when it stops moving; a large video on a weak
+// link can take far longer than any fixed limit.
+const UPLOAD_STALL_MS = 60_000;
+// Once the last byte is sent the server still copies the video to storage
+// before it answers; that wait is bounded separately.
+const UPLOAD_REPLY_MS = 10 * 60_000;
 
 // The status rides on the error: 0 = never reached the server.
 function httpError(message, status, data) {
@@ -91,7 +97,7 @@ export function createApiClient(connection) {
    * Same endpoint as the web app; optional projectId in form.
    * @param {File} file
    * @param {string|null} [projectId]
-   * @param {{ onProgress?: (percent: number) => void }} [options]
+   * @param {{ onProgress?: (percent: number) => void, uploadId?: string }} [options]
    */
   async function uploadVideo(file, projectId = null, options = {}) {
     const form = new FormData();
@@ -104,12 +110,30 @@ export function createApiClient(connection) {
       xhr.open('POST', url);
       // Lets the server reject a bad secret before the video is transferred.
       xhr.setRequestHeader('X-Device-Secret', secret);
-      if (options.onProgress) {
-        xhr.upload.onprogress = (e) => {
-          if (e.lengthComputable) options.onProgress(Math.round((e.loaded / e.total) * 100));
-        };
-      }
-      xhr.onload = () => {
+      // The same id on every retry of this video: the server stores it once.
+      if (options.uploadId) xhr.setRequestHeader('X-Upload-Id', options.uploadId);
+      let lastProgress = Date.now();
+      let sentAt = 0;
+      let stalled = false;
+      const watchdog = setInterval(() => {
+        const now = Date.now();
+        if (sentAt ? now - sentAt > UPLOAD_REPLY_MS : now - lastProgress > UPLOAD_STALL_MS) {
+          stalled = true;
+          xhr.abort();
+        }
+      }, 5000);
+      xhr.upload.onload = () => {
+        sentAt = Date.now();
+      };
+      const done = (fn) => (...args) => {
+        clearInterval(watchdog);
+        fn(...args);
+      };
+      xhr.upload.onprogress = (e) => {
+        lastProgress = Date.now();
+        if (options.onProgress && e.lengthComputable) options.onProgress(Math.round((e.loaded / e.total) * 100));
+      };
+      xhr.onload = done(() => {
         try {
           const data = JSON.parse(xhr.responseText || '{}');
           if (xhr.status >= 200 && xhr.status < 300) resolve(data);
@@ -117,10 +141,10 @@ export function createApiClient(connection) {
         } catch {
           reject(httpError('Invalid server response', xhr.status));
         }
-      };
-      xhr.onerror = () => reject(httpError('Network error during upload', 0));
-      xhr.ontimeout = () => reject(httpError('Upload timed out', 0));
-      xhr.timeout = 5 * 60 * 1000;
+      });
+      xhr.onerror = done(() => reject(httpError('Network error during upload', 0)));
+      xhr.onabort = done(() =>
+        reject(httpError(stalled && sentAt ? 'The server did not confirm the upload in time' : 'Upload stalled — no progress for a minute', 0)));
       xhr.send(form);
     });
   }

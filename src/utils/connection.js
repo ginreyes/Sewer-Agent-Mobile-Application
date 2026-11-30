@@ -8,8 +8,11 @@ export function parseConnectionUrl(input) {
     const deviceId = url.searchParams.get('deviceId');
     const secret = url.searchParams.get('secret');
     const apiBase = url.searchParams.get('apiBase') || (s.startsWith('http') ? url.origin : '');
-    if (!deviceId || !secret) return null;
-    return { deviceId, secret, apiBase: apiBase || 'http://localhost:5000' };
+    // No server address means no usable connection: "localhost" on a tablet
+    // is the tablet itself.
+    const base = apiBase || import.meta.env.VITE_DEFAULT_API_BASE;
+    if (!deviceId || !secret || !base) return null;
+    return { deviceId, secret, apiBase: base };
   } catch (_) {
     return null;
   }
@@ -40,5 +43,25 @@ export function clearSavedConnection() {
     localStorage.removeItem(STORAGE_KEY);
   } catch {
     /* nothing to clear */
+  }
+}
+
+const PROJECTS_KEY = 'concertina.projects';
+
+// The last project list, for picking a project where there is no signal.
+export function loadSavedProjects() {
+  try {
+    const list = JSON.parse(localStorage.getItem(PROJECTS_KEY) || '[]');
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveProjects(list) {
+  try {
+    localStorage.setItem(PROJECTS_KEY, JSON.stringify(list.slice(0, 200)));
+  } catch {
+    /* storage full or unavailable */
   }
 }

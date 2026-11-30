@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { Device } from '@capacitor/device';
 import { Camera, CameraSource, CameraResultType } from '@capacitor/camera';
-import { parseConnectionUrl, loadSavedConnection, saveConnection, clearSavedConnection } from './utils/connection';
+import { parseConnectionUrl, loadSavedConnection, saveConnection, clearSavedConnection, loadSavedProjects, saveProjects } from './utils/connection';
+import { addToQueue, listQueue, removeFromQueue, retryNow, runQueue, unblockAll } from './upload/queue';
 import { createApiClient } from './api/client';
 import { decodeQRFromImageSource } from './utils/qr';
 import logoSewerAi from './assets/logo-sewer-ai.svg';
@@ -76,10 +77,10 @@ export default function App() {
   const [connectStatus, setConnectStatus] = useState({ type: '', message: '' });
   const [devicePreview, setDevicePreview] = useState({ model: '…', mfr: '…', battery: '…', signal: '…', serial: '…' });
   const [sendStatus, setSendStatus] = useState({ type: '', message: '' });
-  const [uploadProgress, setUploadProgress] = useState(0);
+  const [queue, setQueue] = useState([]);
+  const [activeUpload, setActiveUpload] = useState(null); // { id, pct } while a queued video uploads
   const [uploadStatus, setUploadStatus] = useState({ type: '', message: '' });
   const [sending, setSending] = useState(false);
-  const [uploading, setUploading] = useState(false);
 
   const [projectIdInput, setProjectIdInput] = useState('');
   // Projects assigned to this device's operator, fetched after the device
@@ -87,8 +88,10 @@ export default function App() {
   // free-text input if the fetch yields nothing.
   const [projects, setProjects] = useState([]);
   const [projectsLoading, setProjectsLoading] = useState(false);
-  const [checkIn, setCheckIn] = useState({ at: null, rejected: false });
-  const online = !!connection && !checkIn.rejected && checkIn.at != null;
+  // at = last successful check-in (kept through failures, so the pill can say
+  // how long the tablet has been out of reach).
+  const [checkIn, setCheckIn] = useState({ at: null, ok: false, rejected: false });
+  const online = !!connection && checkIn.ok && !checkIn.rejected;
   const videoFileRef = React.useRef(null);
   const canvasRef = React.useRef(null);
 
@@ -97,11 +100,13 @@ export default function App() {
       const p = parseConnectionUrl(urlInput.trim());
       if (p) return p;
     }
-    if (deviceIdInput.trim() && secretInput.trim()) {
+    // A developer's LAN address used to fill in a missing server, which no
+    // field tablet can reach; now the server address must be given.
+    if (deviceIdInput.trim() && secretInput.trim() && (apiBaseInput.trim() || import.meta.env.VITE_DEFAULT_API_BASE)) {
       return {
         deviceId: deviceIdInput.trim(),
         secret: secretInput.trim(),
-        apiBase: apiBaseInput.trim() || import.meta.env.VITE_DEFAULT_API_BASE || 'http://192.168.50.11:5000',
+        apiBase: apiBaseInput.trim() || import.meta.env.VITE_DEFAULT_API_BASE,
       };
     }
     return null;
@@ -127,9 +132,16 @@ export default function App() {
       try {
         const api = createApiClient(conn);
         const list = await api.getProjects();
-        if (!cancelled) setProjects(Array.isArray(list) ? list : []);
+        if (cancelled) return;
+        // Underground the request fails; keep showing the last list we had.
+        if (Array.isArray(list) && list.length) {
+          setProjects(list);
+          saveProjects(list);
+        } else {
+          setProjects(loadSavedProjects());
+        }
       } catch {
-        if (!cancelled) setProjects([]);
+        if (!cancelled) setProjects(loadSavedProjects());
       } finally {
         if (!cancelled) setProjectsLoading(false);
       }
@@ -180,6 +192,34 @@ export default function App() {
     if (connection) saveConnection(connection);
   }, [connection]);
 
+  // Upload queue: refreshed from storage; tried on connect, every 30 s, when
+  // the network returns, and after a good check-in. A new connection (a new
+  // QR) releases videos held back by a refused secret.
+  const refreshQueue = useCallback(() => listQueue().then(setQueue).catch(() => {}), []);
+  // now = the connection just came back (or the server answered a check-in):
+  // try waiting videos straight away instead of sitting out their backoff.
+  const kickQueue = useCallback((now = false) => {
+    if (!connection) return;
+    runQueue(createApiClient(connection), {
+      onProgress: (id, pct) => setActiveUpload(pct == null ? null : { id, pct }),
+      onChange: refreshQueue,
+      now: now === true,
+    }).finally(refreshQueue);
+  }, [connection, refreshQueue]);
+  const kickQueueNow = useCallback(() => kickQueue(true), [kickQueue]);
+
+  useEffect(() => {
+    refreshQueue();
+    if (!connection) return;
+    unblockAll().then(kickQueueNow);
+    const timer = setInterval(kickQueue, 30_000);
+    window.addEventListener('online', kickQueueNow);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('online', kickQueueNow);
+    };
+  }, [connection, kickQueue, kickQueueNow, refreshQueue]);
+
   // Check in every 2 minutes while the app is open and connected, so the
   // device shows as online in Concertina; the server marks it offline after
   // 10 quiet minutes. Paused while the app is in the background.
@@ -189,11 +229,13 @@ export default function App() {
     let timer = null;
     const beat = async () => {
       try {
-        const battery = await getBattery();
-        await api.ingest({ battery: battery ?? undefined, signal: getSignal() || undefined, status: 'active' });
-        setCheckIn({ at: Date.now(), rejected: false });
+        const [battery, waiting] = await Promise.all([getBattery(), listQueue().catch(() => [])]);
+        // The office sees how many videos are stuck on this tablet.
+        await api.ingest({ battery: battery ?? undefined, signal: getSignal() || undefined, status: 'active', pendingUploads: waiting.length });
+        setCheckIn({ at: Date.now(), ok: true, rejected: false });
+        kickQueueNow();
       } catch (e) {
-        setCheckIn({ at: null, rejected: e.status === 401 || e.status === 404 });
+        setCheckIn((prev) => ({ at: prev.at, ok: false, rejected: e.status === 401 || e.status === 404 }));
       }
     };
     const start = () => {
@@ -214,11 +256,12 @@ export default function App() {
       document.removeEventListener('visibilitychange', onVisibility);
       Promise.resolve(appState).then((h) => h?.remove?.());
     };
-  }, [connection]);
+  }, [connection, kickQueueNow]);
 
   const handleDisconnect = () => {
     clearSavedConnection();
-    setCheckIn({ at: null, rejected: false });
+    saveProjects([]);
+    setCheckIn({ at: null, ok: false, rejected: false });
     setConnection(null);
     setUrlInput('');
     setDeviceIdInput('');
@@ -338,6 +381,8 @@ export default function App() {
     }
   };
 
+  // The video joins the queue (kept on the tablet) and uploads as soon as
+  // there is signal; with no signal it waits instead of failing.
   const handleUploadVideo = async () => {
     if (!conn) {
       setUploadStatus({ type: 'error', message: 'Connect the device first (Step 1).' });
@@ -348,22 +393,25 @@ export default function App() {
       setUploadStatus({ type: 'error', message: 'Please choose a video file first.' });
       return;
     }
-    setUploading(true);
-    setUploadProgress(0);
-    setUploadStatus({ type: 'loading', message: 'Uploading video…' });
     try {
-      const api = createApiClient(conn);
-      await api.uploadVideo(file, projectIdInput.trim() || null, {
-        onProgress: (percent) => setUploadProgress(percent),
-      });
-      setUploadProgress(100);
-      setUploadStatus({ type: 'success', message: 'Video uploaded successfully!' });
+      await addToQueue({ file, projectId: projectIdInput.trim() || null });
       if (videoFileRef.current) videoFileRef.current.value = '';
+      setUploadStatus({ type: 'success', message: 'Added to the upload queue. It uploads by itself, even after signal drops.' });
+      await refreshQueue();
+      kickQueue();
     } catch (e) {
-      setUploadStatus({ type: 'error', message: (e.message || 'Upload failed.') });
-    } finally {
-      setUploading(false);
+      setUploadStatus({ type: 'error', message: 'Could not save the video on this tablet: ' + (e.message || 'storage unavailable') });
     }
+  };
+
+  const queueLine = (item) => {
+    if (activeUpload?.id === item.id) return `Uploading ${activeUpload.pct}%`;
+    if (item.state === 'blocked' || item.state === 'failed') return item.error;
+    if (item.nextAt > Date.now()) {
+      const mins = Math.max(1, Math.round((item.nextAt - Date.now()) / 60_000));
+      return `No connection — trying again in ${mins} min`;
+    }
+    return 'Waiting to upload';
   };
 
   const openAppSettings = () => {
@@ -407,7 +455,13 @@ export default function App() {
               checkIn.rejected ? 'bg-red-500' : conn ? 'bg-green-500' : 'bg-gray-400'
             } ${online ? 'animate-pulse' : ''}`}
           />
-          {checkIn.rejected ? 'Secret no longer valid — scan the new QR' : online ? 'Online' : conn ? 'Connected' : 'Not connected'}
+          {checkIn.rejected
+            ? 'Secret no longer valid — scan the new QR'
+            : online
+              ? 'Online'
+              : connection && checkIn.at
+                ? `Offline — last check-in ${new Date(checkIn.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+                : conn ? 'Connected' : 'Not connected'}
           {conn && <span className="ml-auto truncate text-xs text-gray-500">{conn.deviceId.slice(-8)}…</span>}
           {connection && (
             <button type="button" onClick={handleDisconnect} className="shrink-0 text-xs font-semibold text-red-600">
@@ -628,8 +682,7 @@ export default function App() {
                       type="text"
                       value={projectIdInput}
                       onChange={(e) => setProjectIdInput(e.target.value)}
-                      placeholder={projectsLoading ? 'Loading projects…' : 'Project ID to link video'}
-                      disabled={projectsLoading}
+                      placeholder={projectsLoading ? 'Loading projects… (you can type an ID)' : 'Project ID to link video'}
                       className="w-full rounded-xl border border-gray-200 bg-gray-50 py-3 pl-3 text-sm disabled:opacity-60"
                     />
                   )}
@@ -637,15 +690,47 @@ export default function App() {
                 <button
                   type="button"
                   onClick={handleUploadVideo}
-                  disabled={uploading}
                   className="w-full rounded-xl bg-indigo-600 py-4 font-semibold text-white shadow-md hover:bg-indigo-700 disabled:opacity-50"
                 >
-                  {uploading ? <span className="mr-2 inline-block h-5 w-5 animate-spin rounded-full border-2 border-white border-t-transparent" /> : '⬆️ '}
-                  Upload Video
+                  ⬆️ Upload Video
                 </button>
-                {uploadProgress > 0 && uploading && (
-                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-gray-200">
-                    <div className="h-full bg-indigo-600 transition-[width]" style={{ width: `${uploadProgress}%` }} />
+                {queue.length > 0 && (
+                  <div className="rounded-xl border border-gray-200">
+                    <p className="border-b border-gray-100 px-3 py-2 text-xs font-semibold uppercase text-gray-500">
+                      Upload queue ({queue.length})
+                    </p>
+                    <ul className="divide-y divide-gray-100">
+                      {queue.map((item) => {
+                        const active = activeUpload?.id === item.id;
+                        const bad = item.state === 'failed' || item.state === 'blocked';
+                        return (
+                          <li key={item.id} className="px-3 py-2.5">
+                            <div className="flex items-center gap-2">
+                              <span className="min-w-0 flex-1 truncate text-sm font-medium text-gray-800">{item.name}</span>
+                              <span className="shrink-0 text-xs text-gray-400">{(item.size / 1_048_576).toFixed(1)} MB</span>
+                            </div>
+                            <p className={`mt-0.5 text-xs ${bad ? 'text-red-600' : 'text-gray-500'}`}>{queueLine(item)}</p>
+                            {active && (
+                              <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-gray-200">
+                                <div className="h-full bg-indigo-600 transition-[width]" style={{ width: `${activeUpload.pct}%` }} />
+                              </div>
+                            )}
+                            {!active && (
+                              <div className="mt-1.5 flex gap-3 text-xs font-semibold">
+                                {item.state !== 'blocked' && (
+                                  <button type="button" className="text-indigo-600" onClick={() => retryNow(item.id).then(refreshQueue).then(kickQueue)}>
+                                    Retry now
+                                  </button>
+                                )}
+                                <button type="button" className="text-gray-500" onClick={() => removeFromQueue(item.id).then(refreshQueue)}>
+                                  Remove
+                                </button>
+                              </div>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
                   </div>
                 )}
                 <button type="button" onClick={() => setCurrentStep(1)} className="w-full rounded-xl border border-gray-200 py-3 font-semibold text-gray-700">

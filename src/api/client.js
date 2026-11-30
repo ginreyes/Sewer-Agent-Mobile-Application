@@ -9,6 +9,18 @@
  * @param {{ apiBase: string, deviceId: string, secret: string }} connection – from connection URL or manual entry
  */
 
+// A request with no answer used to leave the screen spinning for good (no
+// signal underground). Long enough for a slow link, short enough to give up.
+const REQUEST_TIMEOUT_MS = 20_000;
+
+// The status rides on the error: 0 = never reached the server.
+function httpError(message, status, data) {
+  const err = new Error(message);
+  err.status = status;
+  err.data = data;
+  return err;
+}
+
 function ensureNoTrailingSlash(base) {
   return (base || '').replace(/\/$/, '');
 }
@@ -41,7 +53,18 @@ export function createApiClient(connection) {
       headers['Content-Type'] = 'application/json';
       body = JSON.stringify(body);
     }
-    const res = await fetch(url, { method, headers, body });
+    // AbortController + timer rather than AbortSignal.timeout, which older
+    // Android WebViews on field tablets lack.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? REQUEST_TIMEOUT_MS);
+    let res;
+    try {
+      res = await fetch(url, { method, headers, body, signal: controller.signal });
+    } catch (e) {
+      throw httpError(e.name === 'AbortError' ? 'The server did not answer in time' : 'No connection to the server', 0);
+    } finally {
+      clearTimeout(timer);
+    }
     const text = await res.text();
     let data;
     try {
@@ -49,12 +72,7 @@ export function createApiClient(connection) {
     } catch {
       data = { message: text };
     }
-    if (!res.ok) {
-      const err = new Error(data.message || data.error || `HTTP ${res.status}`);
-      err.status = res.status;
-      err.data = data;
-      throw err;
-    }
+    if (!res.ok) throw httpError(data.message || data.error || `HTTP ${res.status}`, res.status, data);
     return data;
   }
 
@@ -95,13 +113,13 @@ export function createApiClient(connection) {
         try {
           const data = JSON.parse(xhr.responseText || '{}');
           if (xhr.status >= 200 && xhr.status < 300) resolve(data);
-          else reject(new Error(data.message || data.error || `HTTP ${xhr.status}`));
+          else reject(httpError(data.message || data.error || `HTTP ${xhr.status}`, xhr.status, data));
         } catch {
-          reject(new Error('Invalid server response'));
+          reject(httpError('Invalid server response', xhr.status));
         }
       };
-      xhr.onerror = () => reject(new Error('Network error during upload'));
-      xhr.ontimeout = () => reject(new Error('Upload timed out'));
+      xhr.onerror = () => reject(httpError('Network error during upload', 0));
+      xhr.ontimeout = () => reject(httpError('Upload timed out', 0));
       xhr.timeout = 5 * 60 * 1000;
       xhr.send(form);
     });

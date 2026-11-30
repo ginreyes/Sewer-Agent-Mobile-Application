@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { Device } from '@capacitor/device';
 import { Camera, CameraSource, CameraResultType } from '@capacitor/camera';
-import { parseConnectionUrl, loadSavedConnection, saveConnection, clearSavedConnection } from './utils/connection';
+import { parseConnectionUrl, loadSavedConnection, saveConnection, clearSavedConnection, loadSavedProjects, saveProjects } from './utils/connection';
 import { createApiClient } from './api/client';
 import { decodeQRFromImageSource } from './utils/qr';
 import logoSewerAi from './assets/logo-sewer-ai.svg';
@@ -87,8 +87,10 @@ export default function App() {
   // free-text input if the fetch yields nothing.
   const [projects, setProjects] = useState([]);
   const [projectsLoading, setProjectsLoading] = useState(false);
-  const [checkIn, setCheckIn] = useState({ at: null, rejected: false });
-  const online = !!connection && !checkIn.rejected && checkIn.at != null;
+  // at = last successful check-in (kept through failures, so the pill can say
+  // how long the tablet has been out of reach).
+  const [checkIn, setCheckIn] = useState({ at: null, ok: false, rejected: false });
+  const online = !!connection && checkIn.ok && !checkIn.rejected;
   const videoFileRef = React.useRef(null);
   const canvasRef = React.useRef(null);
 
@@ -97,11 +99,13 @@ export default function App() {
       const p = parseConnectionUrl(urlInput.trim());
       if (p) return p;
     }
-    if (deviceIdInput.trim() && secretInput.trim()) {
+    // A developer's LAN address used to fill in a missing server, which no
+    // field tablet can reach; now the server address must be given.
+    if (deviceIdInput.trim() && secretInput.trim() && (apiBaseInput.trim() || import.meta.env.VITE_DEFAULT_API_BASE)) {
       return {
         deviceId: deviceIdInput.trim(),
         secret: secretInput.trim(),
-        apiBase: apiBaseInput.trim() || import.meta.env.VITE_DEFAULT_API_BASE || 'http://192.168.50.11:5000',
+        apiBase: apiBaseInput.trim() || import.meta.env.VITE_DEFAULT_API_BASE,
       };
     }
     return null;
@@ -127,9 +131,16 @@ export default function App() {
       try {
         const api = createApiClient(conn);
         const list = await api.getProjects();
-        if (!cancelled) setProjects(Array.isArray(list) ? list : []);
+        if (cancelled) return;
+        // Underground the request fails; keep showing the last list we had.
+        if (Array.isArray(list) && list.length) {
+          setProjects(list);
+          saveProjects(list);
+        } else {
+          setProjects(loadSavedProjects());
+        }
       } catch {
-        if (!cancelled) setProjects([]);
+        if (!cancelled) setProjects(loadSavedProjects());
       } finally {
         if (!cancelled) setProjectsLoading(false);
       }
@@ -191,9 +202,9 @@ export default function App() {
       try {
         const battery = await getBattery();
         await api.ingest({ battery: battery ?? undefined, signal: getSignal() || undefined, status: 'active' });
-        setCheckIn({ at: Date.now(), rejected: false });
+        setCheckIn({ at: Date.now(), ok: true, rejected: false });
       } catch (e) {
-        setCheckIn({ at: null, rejected: e.status === 401 || e.status === 404 });
+        setCheckIn((prev) => ({ at: prev.at, ok: false, rejected: e.status === 401 || e.status === 404 }));
       }
     };
     const start = () => {
@@ -218,7 +229,8 @@ export default function App() {
 
   const handleDisconnect = () => {
     clearSavedConnection();
-    setCheckIn({ at: null, rejected: false });
+    saveProjects([]);
+    setCheckIn({ at: null, ok: false, rejected: false });
     setConnection(null);
     setUrlInput('');
     setDeviceIdInput('');
@@ -407,7 +419,13 @@ export default function App() {
               checkIn.rejected ? 'bg-red-500' : conn ? 'bg-green-500' : 'bg-gray-400'
             } ${online ? 'animate-pulse' : ''}`}
           />
-          {checkIn.rejected ? 'Secret no longer valid — scan the new QR' : online ? 'Online' : conn ? 'Connected' : 'Not connected'}
+          {checkIn.rejected
+            ? 'Secret no longer valid — scan the new QR'
+            : online
+              ? 'Online'
+              : connection && checkIn.at
+                ? `Offline — last check-in ${new Date(checkIn.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+                : conn ? 'Connected' : 'Not connected'}
           {conn && <span className="ml-auto truncate text-xs text-gray-500">{conn.deviceId.slice(-8)}…</span>}
           {connection && (
             <button type="button" onClick={handleDisconnect} className="shrink-0 text-xs font-semibold text-red-600">
@@ -628,8 +646,7 @@ export default function App() {
                       type="text"
                       value={projectIdInput}
                       onChange={(e) => setProjectIdInput(e.target.value)}
-                      placeholder={projectsLoading ? 'Loading projects…' : 'Project ID to link video'}
-                      disabled={projectsLoading}
+                      placeholder={projectsLoading ? 'Loading projects… (you can type an ID)' : 'Project ID to link video'}
                       className="w-full rounded-xl border border-gray-200 bg-gray-50 py-3 pl-3 text-sm disabled:opacity-60"
                     />
                   )}
